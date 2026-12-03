@@ -23,6 +23,7 @@ from . import settings as settings_handlers
 from . import effects as effects_handlers
 from . import queue as queue_handlers
 from . import download as download_handlers
+from . import pending as pending_handlers
 
 
 async def handle_callback(client: Client, callback_query: CallbackQuery, player, user_client: Client = None):
@@ -89,6 +90,17 @@ async def handle_callback(client: Client, callback_query: CallbackQuery, player,
             await show_rankings(client, message, chat_id, scope, edit=True)
         except Exception as e:
             logger.error(f"Ranking button failed ({scope}): {e}")
+        return
+
+    if data.startswith("pendplay_"):
+        try:
+            await pending_handlers.handle(client, callback_query, player, user_client)
+        except Exception as e:
+            logger.error(f"Pending play button failed ({data}): {e}")
+            try:
+                await callback_query.answer("❌ Error occurred", show_alert=True)
+            except Exception:
+                pass
         return
 
     if data.startswith("download_"):

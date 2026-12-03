@@ -21,6 +21,9 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt \
  && pip install -U "yt-dlp[default]"
 
+ARG YTDLP_REFRESH=0
+RUN pip install -U --pre "yt-dlp[default]"
+
 COPY . .
 
 RUN mkdir -p downloads cache logs data cookies

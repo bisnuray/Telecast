@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 from telecast.core.config import Config
 from telecast.core.logging import logger
 from telecast.services.yt_search import youtube_search
-from telecast.services.cookies import get_cookies_path
+from telecast.services.cookies import get_cookies_path, source_age_days
 
 _executor = ThreadPoolExecutor(max_workers=4)
 
@@ -44,10 +44,21 @@ def _cache_metadata(url: str, metadata: Dict) -> None:
 
 _FALLBACK_CLIENT = 'mweb'
 
+# Fetch more related songs than are queued, so skipping repeats leaves enough.
+_RELATED_POOL = 25
+
+_BOT_CHECK_MARKERS = ("not a bot", "sign in to confirm")
+
+
+def is_bot_check_error(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(marker in text for marker in _BOT_CHECK_MARKERS)
+
 
 class MediaDownloader:
     def __init__(self):
         self.cookies_path = get_cookies_path()
+        self.failure_reasons: Dict[str, str] = {}
 
         self._base_opts = {
             'quiet': True,
@@ -66,6 +77,21 @@ class MediaDownloader:
         if self.cookies_path:
             self._base_opts['cookiefile'] = self.cookies_path
             logger.info(f"YouTube cookies loaded from: {self.cookies_path}")
+
+    def _report_failure(self, action: str, url: str, error: Exception):
+        if not is_bot_check_error(error):
+            self.failure_reasons.pop(url, None)
+            logger.error(f"Failed to {action} {url}: {error}")
+            return
+        age = source_age_days()
+        age_text = f"cookies/yt.txt is {age} day(s) old" if age is not None else "cookies/yt.txt is missing"
+        if not self.cookies_path:
+            age_text = "no cookies file is loaded"
+        self.failure_reasons[url] = f"YouTube rejected the cookies ({age_text}). Export fresh cookies to cookies/yt.txt and restart."
+        logger.error(
+            f"YOUTUBE COOKIES REJECTED: YouTube demanded a sign-in while trying to {action} {url}. "
+            f"{self.failure_reasons[url]}"
+        )
 
     def _make_opts(self, extra: dict = None) -> dict:
         opts = self._base_opts.copy()
@@ -138,7 +164,7 @@ class MediaDownloader:
         try:
             info = await self._extract(url, opts, download=False)
         except Exception as e:
-            logger.error(f"Failed to get metadata for {url}: {e}")
+            self._report_failure("get metadata for", url, e)
             return None
 
         if not info:
@@ -200,7 +226,7 @@ class MediaDownloader:
             logger.error(f"Audio file not found after download for {url}")
             return None
         except Exception as e:
-            logger.error(f"Failed to download audio from {url}: {e}")
+            self._report_failure("download audio from", url, e)
             return None
 
     async def download_video(self, url: str, quality: str = "720p", info: Optional[Dict] = None) -> Optional[str]:
@@ -236,7 +262,7 @@ class MediaDownloader:
             logger.error(f"Downloaded video file not found for {url}")
             return None
         except Exception as e:
-            logger.error(f"Failed to download video from {url}: {e}")
+            self._report_failure("download video from", url, e)
             return None
 
     def _get_format_selector(self, quality: str) -> str:
@@ -421,22 +447,41 @@ class MediaDownloader:
             logger.error(f"Failed to search YouTube for '{query}': {e}")
             return []
 
-    async def get_related_tracks(self, track: Optional[Dict], limit: int = 5) -> List[Dict]:
+    async def get_related_tracks(
+        self, track: Optional[Dict], limit: int = 5, played: Optional[List[Dict]] = None
+    ) -> List[Dict]:
+        """Songs to play after ``track``: YouTube's radio mix for it.
+
+        The watch-page sidebar is only a backup — it suggests any kind of video.
+        """
         video_id = self.track_video_id(track)
         if not video_id:
             return []
 
-        results = await youtube_search.related(video_id, limit=limit)
-        if not results:
-            logger.warning(f"InnerTube related returned nothing for {video_id}; falling back to yt-dlp")
-            return await self._related_ytdlp(video_id, limit)
+        candidates = await self._radio_mix(video_id)
+        if not candidates:
+            logger.warning(f"Radio mix returned nothing for {video_id}; falling back to InnerTube related")
+            candidates = await self._sidebar_related(video_id)
 
-        tracks = []
-        for entry in results[:limit]:
-            if self._too_long(entry.get('duration', 0)):
-                logger.info(f"Skipping related track longer than limit: {entry.get('title')}")
+        fresh = self._pick_related(candidates, [track] + list(played or []), limit)
+        # A mix that has all been heard is still better than leaving it.
+        return fresh or self._pick_related(candidates, [track], limit)
+
+    async def _radio_mix(self, video_id: str) -> List[Dict]:
+        mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+        batch = await self.get_playlist_batch(mix_url, 0, _RELATED_POOL + 1)
+        for entry in batch:
+            entry_id = self.track_video_id(entry)
+            if not entry_id:
                 continue
-            tracks.append({
+            entry['_raw_info'] = {'id': entry_id}
+            entry['thumbnail'] = entry.get('thumbnail') or f"https://i.ytimg.com/vi/{entry_id}/hqdefault.jpg"
+        return batch
+
+    async def _sidebar_related(self, video_id: str) -> List[Dict]:
+        results = await youtube_search.related(video_id, limit=_RELATED_POOL)
+        return [
+            {
                 'type': 'youtube',
                 'url': entry.get('url') or f"https://www.youtube.com/watch?v={entry.get('id')}",
                 'title': entry.get('title', 'Unknown'),
@@ -445,16 +490,34 @@ class MediaDownloader:
                 'thumbnail': entry.get('thumbnail', ''),
                 'is_live': False,
                 '_raw_info': {'id': entry.get('id')},
-            })
-        return tracks
+            }
+            for entry in results
+        ]
 
-    async def _related_ytdlp(self, video_id: str, limit: int) -> List[Dict]:
-        mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
-        batch = await self.get_playlist_batch(mix_url, 0, limit + 1)
-        return [
-            track for track in batch
-            if self.track_video_id(track) != video_id and not self._too_long(track.get('duration', 0))
-        ][:limit]
+    def _pick_related(self, candidates: List[Dict], skip: List[Dict], limit: int) -> List[Dict]:
+        """Drop skipped songs by video id and by title (re-uploads on other channels)."""
+        def signature(item: Dict) -> str:
+            title = str(item.get('title', '')).casefold()
+            # "(Lyrics)" and "[Official Video]" do not make it another song.
+            bare = re.sub(r'\([^)]*\)|\[[^\]]*\]', ' ', title)
+            return ' '.join((bare if bare.strip() else title).split())
+
+        seen_ids = {self.track_video_id(item) for item in skip}
+        seen_signatures = {signature(item) for item in skip}
+        picked = []
+        for item in candidates:
+            item_id = self.track_video_id(item)
+            if not item_id or item_id in seen_ids or signature(item) in seen_signatures:
+                continue
+            if self._too_long(item.get('duration', 0)):
+                logger.info(f"Skipping related track longer than limit: {item.get('title')}")
+                continue
+            seen_ids.add(item_id)
+            seen_signatures.add(signature(item))
+            picked.append(item)
+            if len(picked) >= limit:
+                break
+        return picked
 
     @staticmethod
     def _too_long(duration) -> bool:

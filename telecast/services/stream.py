@@ -1,6 +1,7 @@
 # Copyright (C) @itsSmartDev
 
 import asyncio
+import os
 import time
 from typing import Dict, Optional, Callable, Set
 from pytgcalls import PyTgCalls
@@ -58,6 +59,30 @@ CONTROL_TIMEOUT = 20
 
 EMPTY_VC_GRACE = 60
 
+# A native call holds UDP sockets until it is explicitly stopped.
+ORPHAN_SWEEP_INTERVAL = 120
+
+
+def count_open_sockets() -> Optional[tuple]:
+    """Return ``(udp_sockets, open_fds)`` for this process, or None off Linux."""
+    try:
+        udp_inodes = set()
+        for table in ("/proc/self/net/udp", "/proc/self/net/udp6"):
+            with open(table) as handle:
+                udp_inodes.update(line.split()[9] for line in handle.readlines()[1:])
+        fds = os.listdir("/proc/self/fd")
+    except OSError:
+        return None
+    udp = 0
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target[8:-1] in udp_inodes:
+            udp += 1
+    return udp, len(fds)
+
 
 class TGCallsManager:
     def __init__(self, client):
@@ -75,12 +100,16 @@ class TGCallsManager:
         self._assistant_id: Optional[int] = None
         self.on_vc_empty_callback: Optional[Callable] = None
         self.on_vc_join_callback: Optional[Callable] = None
+        self._joining: Set[int] = set()
+        self._orphan_suspects: Set[int] = set()
+        self._reaper_task: Optional[asyncio.Task] = None
 
     async def initialize(self):
         if not self.call:
             self.call = PyTgCalls(self.client)
             self._register_pytgcalls_handlers()
             await self.call.start()
+            self._reaper_task = asyncio.create_task(self._reaper_loop())
             logger.info("PyTgCalls initialized successfully")
 
     def _register_pytgcalls_handlers(self):
@@ -445,8 +474,47 @@ class TGCallsManager:
                 f"{op_name} timed out after {timeout}s in {chat_id}"
             ) from None
 
+    async def _discard_call(self, chat_id: int):
+        """Release a call the bot does not track, freeing its sockets."""
+        try:
+            await self._await_op(self.call.leave_call(chat_id), LEAVE_TIMEOUT, "leave_call", chat_id)
+        except Exception as e:
+            # The native call is stopped before Telegram is asked to leave, so
+            # "not in a call" here is expected for a join that never finished.
+            logger.info(f"Discarding call in {chat_id}: {e}")
+
+    async def reap_orphan_calls(self):
+        """Discard native calls that stayed untracked for two sweeps in a row."""
+        native = set(await self.call.calls)
+        orphans = native - set(self.streams) - self._joining
+        confirmed = orphans & self._orphan_suspects
+        self._orphan_suspects = orphans - confirmed
+        for chat_id in confirmed:
+            if chat_id in self.streams or chat_id in self._joining:
+                continue
+            logger.warning(f"Orphaned voice call in {chat_id} — discarding it")
+            await self._discard_call(chat_id)
+
+        usage = count_open_sockets()
+        if usage and (native or usage[0] > 1):
+            logger.info(
+                f"Voice resources: native_calls={len(native)} tracked={len(self.streams)} "
+                f"udp_sockets={usage[0]} open_fds={usage[1]}"
+            )
+
+    async def _reaper_loop(self):
+        while True:
+            try:
+                await asyncio.sleep(ORPHAN_SWEEP_INTERVAL)
+                await self.reap_orphan_calls()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Orphan call sweep failed: {e}")
+
     async def play_stream(self, chat_id: int, path: str, video: bool = False, quality: str = "720p", duration: int = 0, seek_position: int = None, audio_quality: str = "high", audio_effect: str = "none", speed=None):
         call = await self.get_call()
+        self._joining.add(chat_id)
 
         try:
             ffmpeg_params = build_ffmpeg_parameters(audio_effect, speed, seek_position)
@@ -537,6 +605,11 @@ class TGCallsManager:
             import traceback
             error_message = str(e)
 
+            # A timeout cancels py-tgcalls mid-join, which skips its own cleanup.
+            # Left alone, the next play would only swap sources on this dead call.
+            if isinstance(e, StreamOperationTimeout) and chat_id not in self.streams:
+                await self._discard_call(chat_id)
+
             if "CHAT_ADMIN_REQUIRED" in error_message:
                 logger.error(f"No active voice chat found in {chat_id} or user client cannot join")
                 raise PermissionError("❌ No active video chat found.\nPlease start the video chat, then try.") from None
@@ -551,6 +624,8 @@ class TGCallsManager:
             logger.error(f"Failed to play stream in {chat_id}: {e}")
             logger.error(f"Traceback: {traceback.format_exc()}")
             raise
+        finally:
+            self._joining.discard(chat_id)
 
     async def _fire_stream_end(self, chat_id: int):
         if chat_id not in self._end_locks:
@@ -678,6 +753,9 @@ class TGCallsManager:
             raise
 
     async def cleanup(self):
+        if self._reaper_task:
+            self._reaper_task.cancel()
+            self._reaper_task = None
         for task in self._monitor_tasks.values():
             task.cancel()
         self._monitor_tasks.clear()

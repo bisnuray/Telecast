@@ -3,6 +3,7 @@
 import asyncio
 import html
 import os
+from collections import deque
 from typing import Optional, Dict
 from pyrogram.enums import ParseMode
 from telecast.core.config import Config
@@ -11,7 +12,8 @@ from telecast.services.queue import queue_manager
 from telecast.services.idle_leave import idle_leave_manager
 from telecast.services.downloader import downloader
 from telecast.services.processor import processor
-from telecast.utils.auto_join import auto_join_handler
+from telecast.utils.auto_join import auto_join_handler, PENDING_TITLE
+from telecast.services.pending_join import pending_joins, PendingRequest
 from telecast.core.errors import FloodWaitError, TelegramServerError, StreamOperationTimeout
 from telecast.core.logging import logger
 from telecast.utils.monitor import monitor_logger
@@ -27,6 +29,7 @@ class PlayerController:
         self.current_playing: Dict[int, Dict] = {}
         self.loop_modes: Dict[int, str] = {}
         self.repeat_counts: Dict[int, int] = {}
+        self.recently_played: Dict[int, deque] = {}
         self.now_playing_messages: Dict[int, int] = {}
         self.playback_start_time: Dict[int, float] = {}
         self.pause_start_time: Dict[int, float] = {}
@@ -166,12 +169,15 @@ class PlayerController:
                         logger.error(f"Failed to log error: {log_error}")
                     if auto_join_handler.is_blocking_error(join_error):
                         logger.warning(f"Assistant cannot join {chat_id} until an admin acts, stopping all playback")
+                        if PENDING_TITLE in join_error:
+                            await self._save_pending_request(chat_id, track)
                         await queue_manager.clear_queue(chat_id)
                         await self.stop(chat_id)
                         return
                     await self.play_next(chat_id)
                     return
 
+                pending_joins.discard(chat_id)
                 logger.info(f"Parallel join+download complete for chat {chat_id}")
 
             elif self.bot_client:
@@ -191,11 +197,14 @@ class PlayerController:
                         logger.error(f"Failed to log error: {log_error}")
                     if auto_join_handler.is_blocking_error(join_error):
                         logger.warning(f"Assistant cannot join {chat_id} until an admin acts, stopping all playback")
+                        if PENDING_TITLE in join_error:
+                            await self._save_pending_request(chat_id, track)
                         await queue_manager.clear_queue(chat_id)
                         await self.stop(chat_id)
                         return
                     await self.play_next(chat_id)
                     return
+                pending_joins.discard(chat_id)
                 logger.info(f"User client confirmed in chat {chat_id}, proceeding with playback")
             old_file_path = self.current_playing.get(chat_id, {}).get('file_path')
 
@@ -230,6 +239,7 @@ class PlayerController:
                         chat_id,
                         chat_title,
                         f"Failed to download: {track.get('title', 'Unknown')}"
+                        + (f"\nReason: {downloader.failure_reasons[track['url']]}" if track.get('url') in downloader.failure_reasons else "")
                     )
                 except Exception as log_error:
                     logger.error(f"Failed to log error: {log_error}")
@@ -257,6 +267,7 @@ class PlayerController:
             if not prev or prev.get('url') != track.get('url') or prev.get('title') != track.get('title'):
                 self.repeat_counts[chat_id] = 0
             self.current_playing[chat_id] = track
+            self._remember_played(chat_id, track)
             self.playback_start_time[chat_id] = asyncio.get_running_loop().time()
             self.pause_start_time.pop(chat_id, None)
             self.total_paused_duration[chat_id] = 0
@@ -522,6 +533,18 @@ class PlayerController:
         except Exception as e:
             logger.error(f"Failed to resume in {chat_id}: {e}")
             return False
+
+    def _remember_played(self, chat_id: int, track: Dict):
+        """Keep what this chat heard lately so autoplay does not repeat it."""
+        self.recently_played.setdefault(chat_id, deque(maxlen=50)).append(track)
+
+    async def _save_pending_request(self, chat_id: int, track: Dict):
+        """Keep the waiting songs so the notice's Play button can bring them back."""
+        tracks = list(await queue_manager.get_queue(chat_id)) or [track]
+        state = queue_manager.get_playlist_state(chat_id)
+        pending_joins.save(chat_id, PendingRequest(
+            tracks, track.get('requested_by_id', 0), dict(state) if state else None
+        ))
 
     async def _notify_join_failure(self, chat_id: int, join_error: str):
         """Show why the assistant couldn't join; rich version when available, markdown text as the fallback."""
@@ -1031,7 +1054,9 @@ class PlayerController:
 
         await self._edit_autoplay_message(chat_id, message_id, messages.autoplay_searching())
 
-        tracks = await downloader.get_related_tracks(seed, limit=Config.AUTOPLAY_BATCH_SIZE)
+        tracks = await downloader.get_related_tracks(
+            seed, limit=Config.AUTOPLAY_BATCH_SIZE, played=list(self.recently_played.get(chat_id, ()))
+        )
 
         if not tracks:
             logger.info(f"No related tracks found for {chat_id}, stopping playback")

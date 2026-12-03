@@ -81,44 +81,34 @@ class AutoJoinHandler:
     async def _pending_message(user_client: Client, chat_id: int) -> JoinNotice:
         label = await AutoJoinHandler._assistant_label(user_client)
 
-        def who(bold: bool):
-            # Telegram turns "@username" in rich text into a mention by itself; explicit mention objects are rejected.
-            return types.RichTextBold(label) if bold else label
+        warning_id = "5408943604829794451"
+        request = " needs admin approval to join this group and play music."
 
-        def step(*parts):
-            return types.InputRichBlockListItem(blocks=[types.InputRichBlockParagraph(list(parts))], type="1")
-
+        # Telegram turns "@username" in rich text into a mention by itself; explicit mention objects are rejected.
         rich = types.InputRichMessage(blocks=[
-            types.InputRichBlockSectionHeading(f"⏳ {PENDING_TITLE}", size=1),
+            types.InputRichBlockPullQuotation(
+                [
+                    types.RichTextBold([types.RichTextCustomEmoji(warning_id, "⚠️"), " Action Required:"]),
+                    "\nAssistant ", label, request,
+                ],
+                credit="Telecast Bot",
+            ),
             types.InputRichBlockDivider(),
-            types.InputRichBlockParagraph([
-                "Assistant ", who(bold=True), " needs admin approval to join this group and play music.",
-            ]),
-            types.InputRichBlockSectionHeading("Action Required", size=2),
-            types.InputRichBlockList([
-                step("Open the ", types.RichTextBold("Join Requests"), " list."),
-                step(types.RichTextBold("Approve"), " ", who(bold=False), "."),
-                step("Send the ", types.RichTextBold("play"), " command again."),
-            ]),
-            types.InputRichBlockBlockQuotation([
-                types.InputRichBlockParagraph([
-                    "💡 ", types.RichTextBold("Tip:"), " Make the bot Admin with ",
-                    types.RichTextBold("Invite Users"), " permission to auto-approve requests.",
-                ]),
+            types.InputRichBlockFooter([
+                "💡 Grant ", types.RichTextBold("Admin"), " + ", types.RichTextBold("Invite Users"),
+                " permission to auto-approve requests.",
             ]),
         ])
 
+        # The title stays in the plain text: callers recognise this notice by it.
         text = (
             f"⏳ **{PENDING_TITLE}**\n\n"
-            f"Assistant **{label}** needs admin approval to join this group and play music.\n\n"
-            f"**Action Required**\n"
-            f"1. Open the **Join Requests** list.\n"
-            f"2. **Approve** {label}.\n"
-            f"3. Send the **play** command again.\n\n"
-            f"💡 **Tip:** Make the bot Admin with **Invite Users** permission to auto-approve requests."
+            f"![⚠️](tg://emoji?id={warning_id}) **Action Required:**\n"
+            f"Assistant {label}{request}\n\n"
+            f"💡 Grant **Admin** + **Invite Users** permission to auto-approve requests."
         )
         from telecast.ui.keyboards import keyboards
-        return JoinNotice(text, rich, keyboards.close_only(chat_id))
+        return JoinNotice(text, rich, keyboards.pending_join(chat_id))
 
     @staticmethod
     async def ensure_user_in_chat(bot_client: Client, user_client: Client, chat_id: int) -> Result:

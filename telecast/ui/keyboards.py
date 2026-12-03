@@ -463,6 +463,13 @@ class Keyboards:
         ]])
 
     @staticmethod
+    def pending_join(chat_id: int) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("▶️ Play", callback_data=f"pendplay_{chat_id}", style=ButtonStyle.SUCCESS),
+            Keyboards.close_only(chat_id).inline_keyboard[0][0],
+        ]])
+
+    @staticmethod
     def logs_close() -> InlineKeyboardMarkup:
         buttons = [
             [

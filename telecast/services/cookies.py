@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import time
 from typing import Optional
 from telecast.core.config import Config
 from telecast.core.logging import logger
@@ -16,6 +17,13 @@ _resolved_done = False
 
 def _is_writable(path: str) -> bool:
     return os.access(path, os.W_OK) and os.access(os.path.dirname(path), os.W_OK)
+
+
+def source_age_days() -> Optional[int]:
+    try:
+        return int((time.time() - os.path.getmtime(_SOURCE_PATH)) // 86400)
+    except OSError:
+        return None
 
 
 def get_cookies_path() -> Optional[str]:
