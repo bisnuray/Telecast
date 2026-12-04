@@ -8,6 +8,7 @@ from telecast.services.queue import queue_manager
 from telecast.utils.permissions import permission_checker
 from telecast.ui.keyboards import keyboards
 from telecast.ui.messages import messages
+from telecast.utils.rich import show_now_playing
 
 
 async def clearplaylist_command(client: Client, message: Message):
@@ -70,11 +71,12 @@ async def playlist_command(client: Client, message: Message, player):
         loop_mode = settings.get('loop_mode', 'off')
         playlist_state = queue_manager.get_playlist_state(message.chat.id)
         playlist_unfetched = (playlist_state['total'] - playlist_state['fetched']) if playlist_state else 0
-        playlist_msg = messages.now_playing(current, current.get('requested_by', 'Unknown'), 0, queue, playlist_unfetched)
-        msg = await message.reply_text(
-            playlist_msg,
-            reply_markup=keyboards.player_controls(message.chat.id, is_paused, current_time, total_time, current.get('is_live', False), loop_mode, len(queue), settings.get('autoplay', False))
+        msg = await show_now_playing(
+            client, message.chat.id, current, queue, playlist_unfetched,
+            keyboards.player_controls(message.chat.id, is_paused, current_time, total_time, current.get('is_live', False), loop_mode, len(queue), settings.get('autoplay', False)),
+            reply_to=message,
         )
+        player.set_playlist_reply(message.chat.id, message.id)
         player.set_now_playing_message(message.chat.id, msg.id)
         import telecast.ui.progress as ui_progress_updater
         if ui_progress_updater.progress_updater:

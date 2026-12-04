@@ -4,6 +4,7 @@ import asyncio
 import html
 import os
 from collections import deque
+from contextlib import asynccontextmanager
 from typing import Optional, Dict
 from pyrogram.enums import ParseMode
 from telecast.core.config import Config
@@ -19,6 +20,7 @@ from telecast.core.logging import logger
 from telecast.utils.monitor import monitor_logger
 from telecast.ui.keyboards import keyboards
 from telecast.ui.messages import messages
+from telecast.utils.rich import show_now_playing
 import telecast.ui.title as ui_title_updater
 import telecast.ui.progress as ui_progress_updater
 
@@ -31,6 +33,7 @@ class PlayerController:
         self.repeat_counts: Dict[int, int] = {}
         self.recently_played: Dict[int, deque] = {}
         self.now_playing_messages: Dict[int, int] = {}
+        self.playlist_reply_ids: Dict[int, int] = {}
         self.playback_start_time: Dict[int, float] = {}
         self.pause_start_time: Dict[int, float] = {}
         self.total_paused_duration: Dict[int, float] = {}
@@ -48,7 +51,10 @@ class PlayerController:
 
     async def _on_stream_end(self, chat_id: int):
         logger.info(f"Handling stream end for chat {chat_id}")
-        await self.play_next(chat_id)
+        ended_track = self.current_playing.get(chat_id)
+        async with self._playback_lock(chat_id):
+            if self.current_playing.get(chat_id) is ended_track:
+                await self.play_next(chat_id)
 
     async def _on_vc_closed(self, chat_id: int, reason: str, actor: Optional[Dict] = None):
         logger.info(f"VC closed callback fired for {chat_id}, reason={reason}")
@@ -66,6 +72,7 @@ class PlayerController:
         self.loop_modes.pop(chat_id, None)
         self.repeat_counts.pop(chat_id, None)
         self.now_playing_messages.pop(chat_id, None)
+        self.playlist_reply_ids.pop(chat_id, None)
         self.playback_start_time.pop(chat_id, None)
         self.pause_start_time.pop(chat_id, None)
         self.total_paused_duration.pop(chat_id, None)
@@ -108,22 +115,65 @@ class PlayerController:
         logger.info(f"Auto-leave (empty VC) callback fired for {chat_id}")
         await self._on_vc_closed(chat_id, "empty")
 
-    async def play(self, chat_id: int, track: Dict):
+    @asynccontextmanager
+    async def _playback_lock(self, chat_id: int):
         lock = self._play_locks.setdefault(chat_id, asyncio.Lock())
         task = asyncio.current_task()
 
         if self._play_lock_owners.get(chat_id) is task:
             # A failed track calls back into play_next -> play from inside this task.
             # asyncio.Lock is not reentrant, so waiting on it here would hang forever.
-            await self._play_inner(chat_id, track)
+            yield
             return
 
         async with lock:
             self._play_lock_owners[chat_id] = task
             try:
-                await self._play_inner(chat_id, track)
+                yield
             finally:
                 self._play_lock_owners.pop(chat_id, None)
+
+    async def play(self, chat_id: int, track: Dict):
+        async with self._playback_lock(chat_id):
+            await self._play_inner(chat_id, track)
+
+    async def remove_queued_track(self, chat_id: int, entry_id: str, *, current: bool) -> bool:
+        async with self._playback_lock(chat_id):
+            queue = await queue_manager.get_queue(chat_id)
+            if current:
+                playing = self.current_playing.get(chat_id)
+                if not queue or not playing or playing.get('_queue_id') != entry_id or queue[0].get('_queue_id') != entry_id:
+                    return False
+                await self._advance_queue(chat_id, repeat_current=False)
+                return True
+
+            position = next((i for i, track in enumerate(queue[1:], start=1)
+                             if track.get('_queue_id') == entry_id), None)
+            if position is None:
+                return False
+
+            removed = await queue_manager.remove_track(chat_id, position)
+            if removed and position == 1 and self.tgcalls.is_playing(chat_id):
+                self._cancel_prefetch(chat_id)
+                self._start_prefetch(chat_id)
+            return removed
+
+    async def move_queued_track(self, chat_id: int, entry_id: str, destination_id: str | None = None) -> bool:
+        async with self._playback_lock(chat_id):
+            queue = await queue_manager.get_queue(chat_id)
+            positions = {track.get('_queue_id'): i for i, track in enumerate(queue[1:], start=1)}
+            source = positions.get(entry_id)
+            destination = positions.get(destination_id) if destination_id else 1
+            if source is None or destination is None:
+                return False
+            if source == destination:
+                return True
+
+            moved = await queue_manager.move_track(chat_id, source, destination)
+            if moved and (source == 1 or destination == 1) and self.tgcalls.is_playing(chat_id):
+                self._cancel_prefetch(chat_id)
+                self._start_prefetch(chat_id)
+            return moved
 
     async def _play_inner(self, chat_id: int, track: Dict):
         self._cancel_autoplay_prompt(chat_id)
@@ -318,13 +368,11 @@ class PlayerController:
                     loop_mode = self.loop_modes.get(chat_id, 'off')
                     initial_position = int(track.get('seek_position', 0))
                     initial_duration = int(track.get('duration', 0))
-                    new_text = messages.now_playing(track, track.get('requested_by', 'Unknown'), initial_position, queue, playlist_unfetched)
                     new_markup = keyboards.player_controls(chat_id, False, initial_position, initial_duration, track.get('is_live', False), loop_mode, len(queue), settings.get('autoplay', False))
 
-                    new_msg = await bot_client.send_message(
-                        chat_id=chat_id,
-                        text=new_text,
-                        reply_markup=new_markup
+                    new_msg = await show_now_playing(
+                        bot_client, chat_id, track, queue, playlist_unfetched, new_markup,
+                        reply_to_id=self.playlist_reply_ids.get(chat_id),
                     )
                     self.now_playing_messages[chat_id] = new_msg.id
                     logger.info(f"Sent new now playing message in {chat_id}")
@@ -607,6 +655,7 @@ class PlayerController:
 
             if chat_id in self.now_playing_messages:
                 del self.now_playing_messages[chat_id]
+            self.playlist_reply_ids.pop(chat_id, None)
 
             if old_file:
                 self._cleanup_file(old_file)
@@ -669,11 +718,15 @@ class PlayerController:
         logger.info(f"Fetched {len(new_tracks)} more tracks for {chat_id}, total fetched={new_fetched}/{total}")
 
     async def play_next(self, chat_id: int):
+        async with self._playback_lock(chat_id):
+            await self._advance_queue(chat_id)
+
+    async def _advance_queue(self, chat_id: int, *, repeat_current=True):
         try:
             settings = await db.get_chat_settings(chat_id)
             loop_mode = settings.get('loop_mode', 'off')
 
-            if loop_mode == 'track':
+            if repeat_current and loop_mode == 'track':
                 current = self.current_playing.get(chat_id)
                 if current:
                     count = self.repeat_counts.get(chat_id, 0)
@@ -815,6 +868,9 @@ class PlayerController:
         except Exception as e:
             logger.error(f"Failed to unmute in {chat_id}: {e}")
             raise
+
+    def set_playlist_reply(self, chat_id: int, message_id: int):
+        self.playlist_reply_ids[chat_id] = message_id
 
     def set_now_playing_message(self, chat_id: int, message_id: int):
         self.now_playing_messages[chat_id] = message_id

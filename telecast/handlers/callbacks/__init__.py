@@ -146,7 +146,7 @@ async def handle_callback(client: Client, callback_query: CallbackQuery, player,
             await settings_handlers.handle(client, callback_query, player, user_client, settings)
         elif data.startswith(("effects_", "seteffect_", "speedmenu_", "setspeed_")):
             await effects_handlers.handle(client, callback_query, player, user_client, settings)
-        elif data.startswith(("queue_", "qpage_", "clearqueue_", "shuffle_", "loadpl_", "delpl_")):
+        elif data.startswith(("queue_", "qedit:", "qpage_", "clearqueue_", "shuffle_", "loadpl_", "delpl_")):
             await queue_handlers.handle(client, callback_query, player, user_client, settings)
 
     except Exception as e:

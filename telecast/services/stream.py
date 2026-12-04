@@ -593,10 +593,10 @@ class TGCallsManager:
             if seek_position and seek_position > 0 and duration > 0:
                 effective_duration = max(1, duration - seek_position)
 
+            old_monitor = self._monitor_tasks.pop(chat_id, None)
+            if old_monitor and old_monitor is not asyncio.current_task():
+                old_monitor.cancel()
             if effective_duration > 0 and self.on_stream_end_callback:
-                if chat_id in self._monitor_tasks:
-                    self._monitor_tasks[chat_id].cancel()
-                    logger.info(f"Cancelled stale monitor task for {chat_id}")
                 task = asyncio.create_task(self._monitor_stream(chat_id, effective_duration))
                 self._monitor_tasks[chat_id] = task
 
@@ -692,9 +692,9 @@ class TGCallsManager:
 
     async def stop_stream(self, chat_id: int):
         self._cancel_empty_vc_timer(chat_id)
-        if chat_id in self._monitor_tasks:
-            self._monitor_tasks[chat_id].cancel()
-            del self._monitor_tasks[chat_id]
+        monitor = self._monitor_tasks.pop(chat_id, None)
+        if monitor and monitor is not asyncio.current_task():
+            monitor.cancel()
             logger.info(f"Cancelled monitor task on stop for {chat_id}")
         call = await self.get_call()
         try:

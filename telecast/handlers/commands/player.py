@@ -7,7 +7,7 @@ from pyrogram.types import Message
 from telecast.db import db
 from telecast.services.queue import queue_manager
 from telecast.services.downloader import downloader
-from telecast.utils.rich import edit_to_playlist_ready
+from telecast.utils.rich import edit_to_playlist_ready, show_now_playing
 from telecast.utils.permissions import permission_checker
 from telecast.utils.validators import validators
 from telecast.ui.keyboards import keyboards
@@ -68,6 +68,7 @@ async def play_command(client: Client, message: Message, player, tgcalls):
                 'requested_by_id': message.from_user.id if message.from_user else 0
             }
             await queue_manager.add_track(message.chat.id, track)
+            player.set_playlist_reply(message.chat.id, message.id)
 
             if not await player.is_playing(message.chat.id):
                 current = await queue_manager.get_current_track(message.chat.id)
@@ -101,9 +102,10 @@ async def play_command(client: Client, message: Message, player, tgcalls):
                 except Exception:
                     pass
                 old_np_id = player.get_now_playing_message(message.chat.id)
-                msg = await message.reply_text(
-                    messages.now_playing(current, current.get('requested_by', 'Unknown'), current_time, queue, playlist_unfetched),
-                    reply_markup=keyboards.player_controls(message.chat.id, is_paused, current_time, total_time, is_live, loop_mode, len(queue), settings.get('autoplay', False))
+                msg = await show_now_playing(
+                    client, message.chat.id, current, queue, playlist_unfetched,
+                    keyboards.player_controls(message.chat.id, is_paused, current_time, total_time, is_live, loop_mode, len(queue), settings.get('autoplay', False)),
+                    reply_to=message,
                 )
                 if old_np_id and old_np_id != msg.id:
                     try:
@@ -161,6 +163,7 @@ async def play_command(client: Client, message: Message, player, tgcalls):
                 track['requested_by'] = requester
                 track['requested_by_id'] = requester_id
                 await queue_manager.add_track(message.chat.id, track)
+            player.set_playlist_reply(message.chat.id, message.id)
 
             loaded = len(first_batch)
             queue_manager.set_playlist_state(
@@ -239,6 +242,7 @@ async def play_command(client: Client, message: Message, player, tgcalls):
                 return
 
         await queue_manager.add_track(message.chat.id, track)
+        player.set_playlist_reply(message.chat.id, message.id)
 
         if not await player.is_playing(message.chat.id):
             current = await queue_manager.get_current_track(message.chat.id)
@@ -272,9 +276,10 @@ async def play_command(client: Client, message: Message, player, tgcalls):
             except Exception:
                 pass
             old_np_id = player.get_now_playing_message(message.chat.id)
-            msg = await message.reply_text(
-                messages.now_playing(current, current.get('requested_by', 'Unknown'), current_time, queue, playlist_unfetched),
-                reply_markup=keyboards.player_controls(message.chat.id, is_paused, current_time, total_time, is_live, loop_mode, len(queue), settings.get('autoplay', False))
+            msg = await show_now_playing(
+                client, message.chat.id, current, queue, playlist_unfetched,
+                keyboards.player_controls(message.chat.id, is_paused, current_time, total_time, is_live, loop_mode, len(queue), settings.get('autoplay', False)),
+                reply_to=message,
             )
             if old_np_id and old_np_id != msg.id:
                 try:

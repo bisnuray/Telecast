@@ -1,25 +1,31 @@
 # Copyright (C) @itsSmartDev
 
 from typing import List, Dict, Optional
+import asyncio
 import random
+from uuid import uuid4
 from telecast.db import db
 from telecast.core.logging import logger
 
 class QueueManager:
     def __init__(self):
         self.queues: Dict[int, List[Dict]] = {}
+        self._save_locks: Dict[int, asyncio.Lock] = {}
         self.playlist_states: Dict[int, Dict] = {}
 
     async def load_queue(self, chat_id: int):
         queue_data = await db.get_queue(chat_id)
-        self.queues[chat_id] = queue_data.get('tracks', [])
+        queue = queue_data.get('tracks', [])
+        for track in queue:
+            track.setdefault('_queue_id', uuid4().hex[:16])
+        self.queues[chat_id] = queue
         return queue_data
 
     async def add_track(self, chat_id: int, track: Dict):
         if chat_id not in self.queues:
             await self.load_queue(chat_id)
 
-        self.queues[chat_id].append(track)
+        self.queues[chat_id].append({**track, '_queue_id': uuid4().hex[:16]})
         await self._save_queue(chat_id)
         logger.info(f"Added track to queue in {chat_id}: {track.get('title')}")
 
@@ -57,7 +63,7 @@ class QueueManager:
 
     async def clear_queue(self, chat_id: int):
         self.queues[chat_id] = []
-        await db.clear_queue(chat_id)
+        await self._save_queue(chat_id)
         logger.info(f"Cleared queue in {chat_id}")
 
     async def clear_upcoming_tracks(self, chat_id: int):
@@ -109,7 +115,9 @@ class QueueManager:
             logger.info(f"Shuffled queue in {chat_id}")
 
     async def _save_queue(self, chat_id: int):
-        await db.update_queue(chat_id, self.queues[chat_id])
+        lock = self._save_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            await db.update_queue(chat_id, self.queues[chat_id].copy())
 
     def set_playlist_state(self, chat_id: int, playlist_url: str, total: int, fetched: int, requested_by: str, requested_by_id: int):
         self.playlist_states[chat_id] = {

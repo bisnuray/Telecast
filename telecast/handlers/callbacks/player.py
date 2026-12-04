@@ -4,7 +4,7 @@ from telecast.db import db
 from telecast.services.queue import queue_manager
 from telecast.ui.keyboards import keyboards
 from telecast.ui.messages import messages
-from telecast.utils.rich import show_settings
+from telecast.utils.rich import show_settings, show_now_playing
 from telecast.utils.permissions import permission_checker
 from telecast.core.logging import logger
 
@@ -140,13 +140,14 @@ async def handle(client, callback_query, player, user_client, settings):
             loop_mode = settings.get('loop_mode', 'off')
             current_time = await player.get_current_time(chat_id)
             total_time = int(current.get('duration', 0))
-            await message.edit_text(
-                messages.now_playing(current, current.get('requested_by', 'Unknown'), current_time, queue, playlist_unfetched),
-                reply_markup=keyboards.player_controls(
+            await show_now_playing(
+                client, chat_id, current, queue, playlist_unfetched,
+                keyboards.player_controls(
                     chat_id, current_time=current_time, total_time=total_time,
                     is_live=current.get('is_live', False), loop_mode=loop_mode,
                     queue_length=len(queue), autoplay=settings.get('autoplay', False)
-                )
+                ),
+                message_id=message.id,
             )
         else:
             await message.edit_text("No track playing")
@@ -227,13 +228,14 @@ async def handle(client, callback_query, player, user_client, settings):
                 loop_mode = settings.get('loop_mode', 'off')
                 current_time = await player.get_current_time(chat_id)
                 total_time = int(current.get('duration', 0))
-                await message.edit_text(
-                    messages.now_playing(current, current.get('requested_by', 'Unknown'), current_time, queue, playlist_unfetched),
-                    reply_markup=keyboards.player_controls(
+                await show_now_playing(
+                    client, chat_id, current, queue, playlist_unfetched,
+                    keyboards.player_controls(
                         chat_id, current_time=current_time, total_time=total_time,
                         is_live=current.get('is_live', False), loop_mode=loop_mode,
                         queue_length=len(queue), autoplay=settings.get('autoplay', False)
-                    )
+                    ),
+                    message_id=message.id,
                 )
         except NotImplementedError as e:
             await callback_query.answer(f"⚠️ {str(e)}", show_alert=True)

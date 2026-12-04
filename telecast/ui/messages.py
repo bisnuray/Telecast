@@ -41,6 +41,78 @@ class Messages:
         return message
 
     @staticmethod
+    def now_playing_rich(track, queue, playlist_unfetched=0, custom_emoji=True, *, selected_id=None, choosing_position=False):
+        from pyrogram import types
+        from pyrogram.enums import ButtonStyle
+
+        def emoji(emoji_id, plain):
+            return types.RichTextCustomEmoji(emoji_id, plain) if custom_emoji else plain
+
+        def queue_button(label, action, style=ButtonStyle.DEFAULT):
+            return types.RichMessageButton(label, style=style, callback_data=f"qedit:{action}")
+
+        selected = next((item for item in queue[1:] if item.get('_queue_id') == selected_id), None) if selected_id else None
+
+        blocks = [
+            types.InputRichBlockParagraph([
+                emoji("5334665104677941170", "🎵"), " ", types.RichTextBold("Music Playlist:")
+            ]),
+            types.InputRichBlockDivider(),
+        ]
+        overflow = []
+        requester = []
+        tracks = [track, *queue[1:]]
+        for number, item in enumerate(tracks, start=1):
+            title = item.get('title') or 'Unknown'
+            if number > 1 and len(title) > 50:
+                title = f"{title[:47]}..."
+            entry_id = item.get('_queue_id')
+            label = f"{number}."
+            is_selected = bool(selected and entry_id == selected_id)
+            if number == 1 or not entry_id:
+                number_text = types.RichTextBold(f"{label}  ")
+            elif is_selected:
+                number_text = types.RichTextButton(queue_button(label, "cancel_move", ButtonStyle.LINK))
+            else:
+                action = f"place:{selected_id}:{entry_id}" if selected and choosing_position else f"select:{entry_id}"
+                number_text = types.RichTextButton(queue_button(label, action))
+            line = [number_text, emoji("5222472119295684375", "🎶"), types.RichTextBold(f" {title}")]
+            if entry_id and (number > 1 or (queue and queue[0].get('_queue_id') == entry_id)):
+                action = "close_current" if number == 1 else "close_track"
+                style = ButtonStyle.LINK if number == 1 or is_selected else ButtonStyle.DANGER
+                line.extend(["  ", types.RichTextButton(queue_button("×", f"{action}:{entry_id}", style))])
+
+            target = blocks if number <= 4 else overflow
+            if number in (1, 5):
+                requester = []
+            if requester:
+                line = [*requester, "\n\n", *line]
+
+            name = item.get('requested_by') or 'Unknown'
+            if item.get('requested_by_id'):
+                name = types.RichTextUrl(name, f"tg://user?id={item['requested_by_id']}")
+            requester = [emoji("5944970130554359187", "👥"), " ",
+                         types.RichTextBold("Requested by:"), " ", name]
+            if number in (4, len(tracks)):
+                line.extend(["\n", *requester])
+            target.append(types.InputRichBlockParagraph(line))
+        if overflow:
+            blocks.append(types.InputRichBlockDetails(f"{len(queue) - 4} more queued tracks", overflow))
+        if playlist_unfetched:
+            blocks.append(types.InputRichBlockParagraph(f"{playlist_unfetched} more from playlist"))
+        if selected:
+            if choosing_position:
+                blocks.append(types.InputRichBlockParagraph([
+                    types.RichTextBold("Choose a position for "), selected.get('title') or 'Unknown',
+                ]))
+            else:
+                blocks.append(types.InputRichBlockButtons([
+                    queue_button("Play next", f"next:{selected_id}", ButtonStyle.SUCCESS),
+                    queue_button("Move to…", f"move:{selected_id}", ButtonStyle.PRIMARY),
+                ]))
+        return types.InputRichMessage(blocks=blocks)
+
+    @staticmethod
     def _create_progress_bar(current: int, total: int, length: int = 20) -> str:
         if total == 0:
             return "━" * length

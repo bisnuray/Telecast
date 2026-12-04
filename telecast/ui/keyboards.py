@@ -53,7 +53,7 @@ class Keyboards:
             progress_text = "0:00 ▸ ────────────── 0:00"
 
         buttons.append([
-            InlineKeyboardButton(progress_text, callback_data=f"progress_{chat_id}")
+            InlineKeyboardButton(progress_text, disabled=off)
         ])
 
         buttons.append([

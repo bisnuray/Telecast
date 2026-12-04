@@ -1,6 +1,7 @@
 # Copyright (C) @itsSmartDev
 
-from pyrogram.types import InlineKeyboardMarkup, Message
+from pyrogram.errors import MessageIdInvalid, ReplyMessageIdInvalid
+from pyrogram.types import InlineKeyboardMarkup, Message, ReplyParameters
 
 from telecast.core.logging import logger
 from telecast.ui.messages import messages
@@ -89,3 +90,39 @@ async def edit_to_playlist_ready(message: Message, loaded: int, total: int, cap_
             await message.edit_text(plain_text)
         except Exception:
             pass
+
+
+async def show_now_playing(client, chat_id, track, queue, playlist_unfetched, markup, *, message_id=None, reply_to=None,
+                           reply_to_id=None, selected_id=None, choosing_position=False):
+    reply_parameters = ReplyParameters(message_id=reply_to_id) if reply_to_id else None
+    for custom_emoji in (True, False):
+        rich = messages.now_playing_rich(
+            track, queue, playlist_unfetched, custom_emoji,
+            selected_id=selected_id, choosing_position=choosing_position,
+        )
+        try:
+            if message_id is not None:
+                return await client.edit_message_text(chat_id, message_id, rich_message=rich, reply_markup=markup)
+            if reply_to is not None:
+                return await reply_to.reply_rich(rich, reply_markup=markup)
+            try:
+                return await client.send_rich_message(
+                    chat_id, rich, reply_markup=markup, reply_parameters=reply_parameters,
+                )
+            except (MessageIdInvalid, ReplyMessageIdInvalid):
+                if reply_parameters is None:
+                    raise
+                reply_parameters = None
+                return await client.send_rich_message(chat_id, rich, reply_markup=markup)
+        except Exception as e:
+            if "MESSAGE_NOT_MODIFIED" in str(e):
+                return
+            logger.debug(f"Rich now-playing update failed in {chat_id}: {e}")
+
+    text = messages.now_playing(track, track.get('requested_by') or 'Unknown', queue=queue,
+                                playlist_unfetched=playlist_unfetched)
+    if message_id is not None:
+        return await client.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+    if reply_to is not None:
+        return await reply_to.reply_text(text, reply_markup=markup)
+    return await client.send_message(chat_id, text, reply_markup=markup, reply_parameters=reply_parameters)
