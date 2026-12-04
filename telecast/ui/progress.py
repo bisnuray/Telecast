@@ -15,8 +15,13 @@ class ProgressUpdater:
         self.update_tasks: Dict[int, asyncio.Task] = {}
         self.current_message_ids: Dict[int, int] = {}
         self.queue_selections: Dict[int, tuple[str, bool]] = {}
+        self.pending_body_refreshes: set[int] = set()
 
-    async def refresh(self, chat_id: int, message_id: int):
+    def schedule_body_refresh(self, chat_id: int, message_id: int):
+        if self.current_message_ids.get(chat_id) == message_id:
+            self.pending_body_refreshes.add(chat_id)
+
+    async def refresh(self, chat_id: int, message_id: int, *, controls_only=False):
         from telecast.services.queue import queue_manager
         from telecast.db import db
 
@@ -32,12 +37,18 @@ class ProgressUpdater:
             int(current.get('duration', 0)), current.get('is_live', False),
             settings.get('loop_mode', 'off'), len(queue), settings.get('autoplay', False),
         )
+        if self.current_message_ids.get(chat_id) != message_id:
+            return
+        if controls_only and chat_id not in self.pending_body_refreshes:
+            await self.client.edit_message_reply_markup(chat_id, message_id, reply_markup=markup)
+            return
+        selected_id, choosing_position = self.queue_selections.get(chat_id, (None, False))
+        await show_now_playing(
+            self.client, chat_id, current, queue, remaining, markup, message_id=message_id,
+            selected_id=selected_id, choosing_position=choosing_position,
+        )
         if self.current_message_ids.get(chat_id) == message_id:
-            selected_id, choosing_position = self.queue_selections.get(chat_id, (None, False))
-            await show_now_playing(
-                self.client, chat_id, current, queue, remaining, markup, message_id=message_id,
-                selected_id=selected_id, choosing_position=choosing_position,
-            )
+            self.pending_body_refreshes.discard(chat_id)
 
     async def _update_loop(self, chat_id: int, message_id: int):
         try:
@@ -56,7 +67,7 @@ class ProgressUpdater:
                         break
 
                     try:
-                        await self.refresh(chat_id, message_id)
+                        await self.refresh(chat_id, message_id, controls_only=True)
                     except MessageNotModified:
                         pass
                     except FloodWait as e:
@@ -83,6 +94,7 @@ class ProgressUpdater:
     def start_updates(self, chat_id: int, message_id: int):
         if self.current_message_ids.get(chat_id) != message_id:
             self.queue_selections.pop(chat_id, None)
+            self.pending_body_refreshes.discard(chat_id)
         self.current_message_ids[chat_id] = message_id
         if chat_id in self.update_tasks:
             task = self.update_tasks[chat_id]
@@ -96,6 +108,7 @@ class ProgressUpdater:
     def stop_updates(self, chat_id: int):
         self.current_message_ids.pop(chat_id, None)
         self.queue_selections.pop(chat_id, None)
+        self.pending_body_refreshes.discard(chat_id)
         if chat_id in self.update_tasks:
             task = self.update_tasks[chat_id]
             if not task.done():

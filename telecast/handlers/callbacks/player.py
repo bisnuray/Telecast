@@ -1,6 +1,7 @@
 # Copyright (C) @itsSmartDev
 
 from telecast.db import db
+import telecast.ui.progress as progress
 from telecast.services.queue import queue_manager
 from telecast.ui.keyboards import keyboards
 from telecast.ui.messages import messages
@@ -44,6 +45,10 @@ async def handle(client, callback_query, player, user_client, settings):
     data = callback_query.data
     message = callback_query.message
     chat_id = message.chat.id
+
+    updater = progress.progress_updater
+    if updater and data.startswith(("loop_", "setloop_", "volume_", "mute_btn_", "unmute_btn_")):
+        updater.schedule_body_refresh(chat_id, message.id)
 
     if data.startswith("pause_"):
         await player.pause(chat_id)

@@ -3,6 +3,7 @@
 from pyrogram import Client
 from pyrogram.types import Message
 
+import telecast.ui.progress as progress
 from telecast.db import db
 from telecast.services.queue import queue_manager
 from telecast.utils.permissions import permission_checker
@@ -45,6 +46,11 @@ async def clearplaylist_command(client: Client, message: Message):
     success = await queue_manager.clear_upcoming_tracks(message.chat.id)
 
     if success:
+        updater = progress.progress_updater
+        if updater:
+            message_id = updater.current_message_ids.get(message.chat.id)
+            if message_id:
+                updater.schedule_body_refresh(message.chat.id, message_id)
         await status_msg.edit_text(f"✅ **Removed {tracks_cleared} upcoming track(s).**")
     else:
         await status_msg.edit_text("❌ **Failed to clear playlist**")

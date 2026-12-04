@@ -138,6 +138,9 @@ async def handle(client, callback_query, player, user_client, settings):
     elif data.startswith("shuffle_"):
         await queue_manager.shuffle_queue(chat_id)
         await callback_query.answer("🔀 Queue shuffled")
+        updater = progress.progress_updater
+        if updater:
+            updater.schedule_body_refresh(chat_id, message.id)
 
     elif data.startswith("loadpl_"):
         parts = data.split("_", 2)
